@@ -22,6 +22,35 @@ import { DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, GAME_PATH_MAX_BYTE
 const here = fileURLToPath(new URL('.', import.meta.url));
 const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
+// Lantern Keeper hand-in checks, written for this entry: refuse early and name
+// exactly what is missing, instead of handing in a game that cannot be played
+// or judged. The kit starter copied blindly; these checks are ours.
+const lanternEntryPage = join(here, 'game', 'index.html');
+if (!existsSync(lanternEntryPage)) {
+  console.error('main.ts: cannot hand in: game/index.html is missing — the page a browser opens is not there');
+  process.exit(1);
+}
+const lanternShotFolder = join(here, 'screenshots');
+const lanternShotNames = existsSync(lanternShotFolder)
+  ? readdirSync(lanternShotFolder).filter((shot) => /\.(png|jpe?g)$/i.test(shot))
+  : [];
+if (lanternShotNames.length < 3 || lanternShotNames.length > 4) {
+  console.error(
+    `main.ts: cannot hand in: screenshots/ holds ${lanternShotNames.length} image(s), but the hand-in needs 3 or 4 PNG/JPEG screenshots`,
+  );
+  process.exit(1);
+}
+
+// Count every plain file under a folder, walking subfolders, so the hand-in
+// summary below can say how much of the game actually landed in /output.
+function lanternCountFiles(folder: string): number {
+  let found = 0;
+  for (const entry of readdirSync(folder, { withFileTypes: true })) {
+    found += entry.isDirectory() ? lanternCountFiles(join(folder, entry.name)) : 1;
+  }
+  return found;
+}
+
 mkdirSync(out, { recursive: true });
 cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
 mkdirSync(join(out, 'screenshots'), { recursive: true });
@@ -42,6 +71,11 @@ try {
   writeFileSync(
     join(out, 'dossier.json'),
     buildDossier(out, caps),
+  );
+  const handedGameFiles = lanternCountFiles(join(out, 'game'));
+  const handedDossierBytes = lstatSync(join(out, 'dossier.json')).size;
+  console.log(
+    `main.ts: handed in ${handedGameFiles} game file(s), ${lanternShotNames.length} screenshot(s), dossier.json ${handedDossierBytes.toLocaleString('en-US')} bytes`,
   );
 } catch (err) {
   if (!(err instanceof DossierError)) throw err;
