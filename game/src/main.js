@@ -1,134 +1,160 @@
-// Boot and the one loop: input is read every frame, the world advances in fixed 1/60 s steps
-// (several in a slow frame, none in a fast one), and the renderer paints what is there. The game
-// moves between four screens: title, play, paused and game over.
-//
-// ?seed=N fixes the falling pattern. ?shot=start|play|end (with &seed=N) stages that scene
-// instead of running the loop, paints it twice and sets window.__shotReady for a screenshot.
-import { BEST_KEY, LIVES, STEP } from './config.js';
-import { createRandom } from './random.js';
-import { createWorld, EVENT_HIT, EVENT_OVER } from './world.js';
-import { ACTION_CONFIRM, ACTION_PAUSE, createInput } from './input.js';
-import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+// Entry point: boots the canvas, runs the loop, wires mouse and keyboard, and
+// hands the ?shot= staging to shots.js so screenshots are deterministic.
+import { VIEW, paintScene } from './scene.js';
+import { drawMira, drawCat } from './character.js';
+import { HOTSPOTS, hotspotAt, drawProps, drawHotspotMarkers } from './hotspots.js';
+import { useHotspot, shipHitsRocks } from './actions.js';
+import { drawHud, muteButtonAt } from './render.js';
+import { slotAt } from './inventory.js';
+import { freshState, SHIP_SECONDS } from './state.js';
+import { lineFor } from './dialogue.js';
+import { unlockAudio, playSound } from './audio.js';
 import { stageShot } from './shots.js';
 
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
-const MAX_FRAME = 0.25;
-
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
-
 const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
 const status = document.getElementById('status');
-const world = createWorld(createRandom(seed));
-const renderer = createRenderer(canvas);
 
-function readBest() {
-  try {
-    return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
-  } catch {
-    return 0;
-  }
+let state = freshState();
+let scale = 1;
+let offsetX = 0;
+let offsetY = 0;
+
+function resize() {
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = Math.floor(window.innerWidth * dpr);
+  canvas.height = Math.floor(window.innerHeight * dpr);
+  scale = Math.min(canvas.width / VIEW.width, canvas.height / VIEW.height);
+  offsetX = (canvas.width - VIEW.width * scale) / 2;
+  offsetY = (canvas.height - VIEW.height * scale) / 2;
+}
+window.addEventListener('resize', resize);
+resize();
+
+function toGameCoords(event) {
+  const rect = canvas.getBoundingClientRect();
+  const px = (event.clientX - rect.left) * (canvas.width / rect.width);
+  const py = (event.clientY - rect.top) * (canvas.height / rect.height);
+  return { x: (px - offsetX) / scale, y: (py - offsetY) / scale };
 }
 
-function saveBest(value) {
-  try {
-    window.localStorage.setItem(BEST_KEY, String(value));
-  } catch {
-    // Storage can be off (private windows): the best score then lasts this visit only.
-  }
+function describeState() {
+  const picked = state.inventory.length === 0
+    ? 'nothing yet'
+    : state.inventory.join(' and ');
+  status.textContent = `${state.line} Inventory: ${picked}.`;
 }
 
-function runShot(name) {
-  const scene = stageShot(name, world);
-  let painted = 0;
-  function paint() {
-    renderer.draw(world.state, scene.screen, scene.best);
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
-  }
-  requestAnimationFrame(paint);
+function restart() {
+  state = freshState();
+  state.line = lineFor(state, 'restart');
+  describeState();
 }
 
-function runGame() {
-  const input = createInput(canvas);
-  let screen = SCREEN_TITLE;
-  let best = readBest();
-  let accumulator = 0;
-  let last = performance.now();
+canvas.addEventListener('mousemove', (event) => {
+  const { x, y } = toGameCoords(event);
+  const hit = hotspotAt(x, y);
+  const slot = hit ? null : slotAt(x, y);
+  state.hover = hit ? hit.id : null;
+  canvas.style.cursor = hit || slot || muteButtonAt(x, y) ? 'pointer' : 'default';
+});
 
-  // Screen readers (and anyone watching the page's text) hear the screen changes and each hit.
-  function announce(message) {
-    status.textContent = message;
+canvas.addEventListener('click', (event) => {
+  unlockAudio();
+  const { x, y } = toGameCoords(event);
+  if (state.phase !== 'playing') {
+    restart();
+    return;
   }
-
-  function startGame() {
-    world.reset();
-    accumulator = 0;
-    screen = SCREEN_PLAY;
-    announce(`Playing. ${LIVES} lives.`);
+  if (muteButtonAt(x, y)) {
+    state.muted = !state.muted;
+    playSound('click');
+    return;
   }
-
-  function endGame() {
-    screen = SCREEN_OVER;
-    if (world.state.score > best) {
-      best = world.state.score;
-      saveBest(best);
+  const slot = slotAt(x, y);
+  if (slot) {
+    if (state.inventory.includes(slot.item)) {
+      state.selected = state.selected === slot.item ? null : slot.item;
+      playSound('click');
     }
-    announce(`Game over. Score ${world.state.score}. Best ${best}.`);
+    return;
   }
+  const hit = hotspotAt(x, y);
+  if (hit) {
+    useHotspot(state, hit.id);
+    describeState();
+  }
+});
 
-  function handleActions() {
-    const actions = input.takeActions();
-    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) startGame();
-    else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
-      screen = SCREEN_PLAY;
-      announce('Playing.');
+window.addEventListener('keydown', (event) => {
+  if (event.key === 'r' || event.key === 'R') {
+    restart();
+    return;
+  }
+  if (state.phase !== 'playing') return;
+  if (event.key === 'Tab') {
+    event.preventDefault();
+    const dir = event.shiftKey ? -1 : 1;
+    state.focusIndex = (state.focusIndex + dir + HOTSPOTS.length) % HOTSPOTS.length;
+    state.hover = HOTSPOTS[state.focusIndex].id;
+    return;
+  }
+  if (event.key === 'Enter' || event.key === ' ') {
+    if (state.focusIndex >= 0) {
+      unlockAudio();
+      useHotspot(state, HOTSPOTS[state.focusIndex].id);
+      describeState();
+    }
+    return;
+  }
+  if (event.key === '1' || event.key === '2') {
+    const item = event.key === '1' ? 'oil' : 'matches';
+    if (state.inventory.includes(item)) {
+      state.selected = state.selected === item ? null : item;
+      playSound('click');
     }
   }
-
-  function step() {
-    if (screen === SCREEN_TITLE) {
-      world.step(STEP, 0, true);
-      return;
-    }
-    const events = world.step(STEP, input.direction(), false);
-    if (events & EVENT_OVER) endGame();
-    else if (events & EVENT_HIT) announce(world.state.lives === 1 ? 'Hit. 1 life left.' : `Hit. ${world.state.lives} lives left.`);
+  if (event.key === 'm' || event.key === 'M') {
+    state.muted = !state.muted;
   }
+});
 
-  function frame(now) {
-    requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
-    last = now;
-    handleActions();
-    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
-      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
-        step();
-        accumulator -= STEP;
+// A ?shot= query stages a fixed scene for screenshots (see shots.js).
+const shot = new URLSearchParams(window.location.search).get('shot');
+if (shot) {
+  stageShot(shot, state);
+  describeState();
+}
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  if (!shot) {
+    state.time += dt;
+    if (state.phase === 'playing') {
+      state.shipProgress += dt / SHIP_SECONDS;
+      if (state.shipProgress >= 1) {
+        state.shipProgress = 1;
+        shipHitsRocks(state);
+        describeState();
       }
-    } else {
-      accumulator = 0;
     }
-    renderer.draw(world.state, screen, best);
+  } else {
+    // Staged shots still animate gently (waves, flame) but the ship holds still.
+    state.time += dt;
   }
-
-  // Leaving the tab pauses a running game rather than letting blocks fall unseen.
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    }
-  });
-
-  announce('Block Dodger. Press Space or click to start.');
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#141021';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.setTransform(scale, 0, 0, scale, offsetX, offsetY);
+  paintScene(ctx, state);
+  drawMira(ctx, state);
+  drawProps(ctx, state);
+  drawCat(ctx, state);
+  drawHotspotMarkers(ctx, state);
+  drawHud(ctx, state);
   requestAnimationFrame(frame);
 }
-
-if (shot) runShot(shot);
-else runGame();
+requestAnimationFrame(frame);
+describeState();
